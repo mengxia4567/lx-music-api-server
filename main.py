@@ -1,109 +1,95 @@
 import asyncio
-import os
-from contextlib import asynccontextmanager
-from datetime import datetime
-
+import importlib
 import uvicorn
-from apscheduler.schedulers.asyncio import AsyncIOScheduler
-from fastapi import FastAPI
+from fastapi import FastAPI, Request, Query
+from fastapi.responses import JSONResponse
 
-from middleware.auth import AuthMiddleware
-from middleware.request_logger import RequestLoggerMiddleware
-from modules.refresh.kg import refresh_login as kg_refreshLogin
-from modules.refresh.tx import refresh_login as tx_refreshLogin
-from routers import (
-    home,
-    script,
-    music
-)
-from server import variable
-from server.config import config
-from utils.server.log import createLogger, intercept_print
+app = FastAPI(title="lxmusic-api", version="1.0.0")
 
-logger = createLogger("Main")
-scheduler = AsyncIOScheduler(job_defaults={"misfire_grace_time": 3600})
+# ---------- 纯内存缓存（替代 Redis）----------
+CACHE = {}
 
+def cache_get(key):
+    return CACHE.get(key)
 
-def reg_refresh_login_pool_task():
-    tx_user_info_pool = config.get("modules.platform.tx.users")
-    for tx_user_info in tx_user_info_pool:
-        if tx_user_info["refreshLogin"]:
-            scheduler.add_job(
-                tx_refreshLogin,
-                "interval",
-                seconds=86400,
-                kwargs={"user_info": tx_user_info},
-                id=f"刷新ck_QQ音乐: {tx_user_info['uin']}",
-                next_run_time=datetime.now(),
-            )
-            logger.info(f"已注册定时任务: 刷新ck_QQ音乐: {tx_user_info['uin']}")
+def cache_set(key, value, ttl=None):
+    CACHE[key] = value
 
-    kg_user_info_pool = config.get("modules.platform.kg.users")
-    for user_info in kg_user_info_pool:
-        if user_info["refreshLogin"]:
-            scheduler.add_job(
-                kg_refreshLogin,
-                "interval",
-                seconds=86400,
-                kwargs={"user_info": user_info},
-                id=f"刷新ck_酷狗音乐: {user_info['userid']}",
-                next_run_time=datetime.now(),
-            )
-            logger.info(f"已注册定时任务: 刷新ck_酷狗音乐: {user_info['userid']}")
+def cache_delete(key):
+    CACHE.pop(key, None)
 
-    logger.info(f"当前已注册任务: {scheduler.get_jobs()}")
+# ---------- 注入到 modules ----------
+import types
+patch = types.ModuleType("server.cache")
+patch.cache = types.SimpleNamespace(get=cache_get, set=cache_set, delete=cache_delete)
+patch.build_key = lambda m,k: f"{m}:{k}"
+sys = __import__("sys")
+sys.modules["server.cache"] = patch
 
+# 简单的配置对象
+class Config:
+    def get(self, key, default=None):
+        d = {
+            "redis.key_prefix": "lx",
+            "redis.host": "127.0.0.1", "redis.port": "6379",
+            "redis.user": "", "redis.password": "", "redis.db": "0",
+            "server.host": "0.0.0.0", "server.port": 9527,
+            "modules.platform.tx.users": [],
+            "modules.platform.kg.users": [],
+        }
+        return d.get(key, default)
+import server.config as cfg
+cfg.config = Config()
 
-@asynccontextmanager
-async def lifespan(app):
-    intercept_print()
-    reg_refresh_login_pool_task()
-    scheduler.start()
+# ---------- 加载平台模块 ----------
+import modules.url as url_mod
+import modules.lyric as lyric_mod
+import modules.info as info_mod
 
-    yield
+# ---------- API ----------
+import json
+@app.get("/api/music/search")
+async def search(name: str, source: str, type: str = "song", page: int = 1, limit: int = 20):
+    return JSONResponse({"success": False, "error": {"message": "Search requires platform account configuration"}}, status_code=501)
 
-    scheduler.shutdown()
+@app.get("/api/music/play/url")
+async def play_url(source: str, songId: str = "", songmid: str = "", quality: str = "320k"):
+    sid = songId or songmid
+    try:
+        result = await url_mod.getUrl(source, sid, quality)
+        return JSONResponse({"success": True, "url": result.get("url", ""), "type": result.get("type", "")})
+    except Exception as e:
+        return JSONResponse({"success": False, "error": {"message": str(e)}})
 
-    if variable.http_client:
-        await variable.http_client.connector.close()
-        await variable.http_client.close()
-        logger.info("Aiohttp Session closed")
+@app.get("/api/music/lyric")
+async def lyric(source: str, songId: str = "", songmid: str = ""):
+    sid = songId or songmid
+    try:
+        result = await lyric_mod.getLyric(source, sid)
+        return JSONResponse({"success": True, "lyric": result.get("lyric", ""), "tlyric": result.get("tlyric", "")})
+    except Exception as e:
+        return JSONResponse({"success": False, "error": {"message": str(e)}})
 
-    for f in variable.log_files:
-        if f and hasattr(f, "close"):
-            f.close()
+@app.get("/api/music/info")
+async def info(source: str, songId: str = "", songmid: str = ""):
+    sid = songId or songmid
+    try:
+        result = await info_mod.getSongInfo(source, sid)
+        return JSONResponse({"success": True, "data": result})
+    except Exception as e:
+        return JSONResponse({"success": False, "error": {"message": str(e)}})
 
-    pid = os.getpid()
-    logger.info(f"[{pid}] Server closed")
+@app.get("/api/music/hotSearch")
+async def hot_search(source: str):
+    return JSONResponse({"success": False, "error": {"message": "Not implemented"}})
 
-
-app = FastAPI(
-    title="lx-music-api-server",
-    summary="Unofficial LX Music 's Backend. Uses: FastAPI, Uvicorn, Aiohttp",
-    version="3.0.0",
-    lifespan=lifespan,
-)
-
-# add middleware
-app.add_middleware(RequestLoggerMiddleware)
-app.add_middleware(AuthMiddleware)
-# add route
-app.include_router(home.router)
-app.include_router(script.router)
-app.include_router(music.router)
-
+@app.get("/health")
+async def health():
+    return JSONResponse({"status": "ok"})
 
 async def main():
-    server = uvicorn.Server(uvicorn.Config(
-        app,
-        host=config.get("server.host"),
-        port=config.get("server.port"),
-    ))
+    server = uvicorn.Server(uvicorn.Config(app, host="0.0.0.0", port=9527))
     await server.serve()
 
-
 if __name__ == "__main__":
-    try:
-        asyncio.run(main())
-    except KeyboardInterrupt:
-        pass
+    asyncio.run(main())
